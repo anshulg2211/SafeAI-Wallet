@@ -1,4 +1,12 @@
 const express = require('express');
+const MAX_BALANCE_PAISE = Number.MAX_SAFE_INTEGER;
+
+class TransferAbort extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function createApp(db) {
   const app = express();
@@ -40,9 +48,12 @@ function createApp(db) {
       return res.status(400).json({ error: 'Provide a valid account id and positive integer amountPaise' });
     }
     const result = db.prepare(
-      "UPDATE accounts SET balance_paise = balance_paise + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?"
-    ).run(amount, id);
-    if (result.changes === 0) return res.status(404).json({ error: 'Account not found' });
+      "UPDATE accounts SET balance_paise = balance_paise + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND balance_paise <= ?"
+    ).run(amount, id, MAX_BALANCE_PAISE - amount);
+    if (result.changes === 0) {
+      if (!accountById.get(id)) return res.status(404).json({ error: 'Account not found' });
+      return res.status(409).json({ error: 'Balance limit exceeded' });
+    }
     const account = accountById.get(id);
     return res.json({ id, balancePaise: account.balance_paise, updatedAt: account.updated_at });
   });
@@ -62,8 +73,12 @@ function createApp(db) {
       }
     }
 
-    if (!accountById.get(toId)) {
+    const destination = accountById.get(toId);
+    if (!destination) {
       return { error: 'Destination account not found', status: 404 };
+    }
+    if (destination.balance_paise > MAX_BALANCE_PAISE - amount) {
+      return { error: 'Balance limit exceeded', status: 409 };
     }
     const debit = db.prepare(
       "UPDATE accounts SET balance_paise = balance_paise - ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND balance_paise >= ?"
@@ -74,9 +89,12 @@ function createApp(db) {
     }
 
     const credit = db.prepare(
-      "UPDATE accounts SET balance_paise = balance_paise + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?"
-    ).run(amount, toId);
-    if (credit.changes === 0) return { error: 'Destination account not found', status: 404 };
+      "UPDATE accounts SET balance_paise = balance_paise + ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ? AND balance_paise <= ?"
+    ).run(amount, toId, MAX_BALANCE_PAISE - amount);
+    if (credit.changes === 0) {
+      // Throwing aborts the transaction and rolls back the source debit.
+      throw new TransferAbort('Balance limit exceeded', 409);
+    }
 
     const transfer = db.prepare(
       'INSERT INTO transfers (from_account_id, to_account_id, amount_paise, idempotency_key) VALUES (?, ?, ?, ?)'
@@ -99,7 +117,15 @@ function createApp(db) {
       return res.status(400).json({ error: 'Idempotency-Key must contain 1 to 255 characters' });
     }
 
-    const result = performTransfer.immediate(fromAccountId, toAccountId, amountPaise, idempotencyKey);
+    let result;
+    try {
+      result = performTransfer.immediate(fromAccountId, toAccountId, amountPaise, idempotencyKey);
+    } catch (error) {
+      if (error instanceof TransferAbort) {
+        return res.status(error.status).json({ error: error.message });
+      }
+      throw error;
+    }
     if (result.error) return res.status(result.status).json({ error: result.error });
     return res.status(result.duplicate ? 200 : 201).json({
       transferId: result.id,

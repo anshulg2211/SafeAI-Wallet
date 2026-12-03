@@ -13,7 +13,7 @@ Install dependencies with `npm install`, then start the API with `npm start`. It
 - `POST /accounts/:id/deposits` — deposit `{ "amountPaise": 500 }`.
 - `POST /transfers` — transfer `{ "fromAccountId": 1, "toAccountId": 2, "amountPaise": 125 }`. Optionally send an `Idempotency-Key` header to make retries safe.
 
-Amounts must be positive safe integers. A transfer between the same account is rejected; insufficient funds return `409`.
+Amounts must be positive safe integers. Account balances cannot exceed `Number.MAX_SAFE_INTEGER` paise; a deposit or transfer that would exceed the limit returns `409` with `Balance limit exceeded`. A transfer between the same account is rejected, and insufficient funds return `409`.
 
 ## Example
 
@@ -29,7 +29,7 @@ curl http://localhost:3000/accounts/1
 
 ## Implementation notes
 
-Transfers use an immediate SQLite transaction, a conditional debit, and a ledger row in the same commit. A failed debit or credit rolls back the transaction, so the source cannot be overdrawn and a partial transfer cannot be stored. Account `updatedAt` changes on deposits and on both sides of a successful transfer. An optional `Idempotency-Key` is stored with the transfer: retrying the same key and request returns the original transfer without moving money again, while reusing a key for different transfer details returns `409`. Existing SQLite databases are migrated automatically. The SQLite file persists balances across restarts.
+Transfers use an immediate SQLite transaction, a conditional debit, and a ledger row in the same commit. A failed debit or credit rolls back the transaction, so the source cannot be overdrawn and a partial transfer cannot be stored. SQLite constraints and triggers enforce the safe integer balance limit, including for existing databases. Account `updatedAt` changes on deposits and on both sides of a successful transfer. An optional `Idempotency-Key` is stored with the transfer: retrying the same key and request returns the original transfer without moving money again, while reusing a key for different transfer details returns `409`. Existing SQLite databases are migrated automatically. The SQLite file persists balances across restarts.
 
 The Jest suite covers account creation, deposits and validation, successful and refused transfers, duplicate idempotency keys, concurrent transfers, and persistence after reopening the database.
 

@@ -198,3 +198,91 @@ test('SUCCESS (200) Case 15: balances persist after reopening the SQLite databas
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test('ERROR (409) Case 16: deposit cannot push balance above the safe integer limit', async () => {
+  const account = await request(app).post('/accounts').expect(201);
+  await request(app).post(`/accounts/${account.body.id}/deposits`)
+    .send({ amountPaise: Number.MAX_SAFE_INTEGER })
+    .expect(200);
+
+  const response = await request(app).post(`/accounts/${account.body.id}/deposits`)
+    .send({ amountPaise: 1 })
+    .expect(409);
+
+  expect(response.body.error).toBe('Balance limit exceeded');
+  const balance = await request(app).get(`/accounts/${account.body.id}`).expect(200);
+  expect(balance.body.balancePaise).toBe(Number.MAX_SAFE_INTEGER);
+});
+
+test('ERROR (409) Case 17: destination overflow leaves both transfer balances unchanged', async () => {
+  const source = await request(app).post('/accounts').expect(201);
+  const destination = await request(app).post('/accounts').expect(201);
+  await request(app).post(`/accounts/${source.body.id}/deposits`).send({ amountPaise: 100 }).expect(200);
+  await request(app).post(`/accounts/${destination.body.id}/deposits`)
+    .send({ amountPaise: Number.MAX_SAFE_INTEGER })
+    .expect(200);
+
+  const response = await request(app).post('/transfers').send({
+    fromAccountId: source.body.id,
+    toAccountId: destination.body.id,
+    amountPaise: 1,
+  }).expect(409);
+
+  expect(response.body.error).toBe('Balance limit exceeded');
+  const sourceBalance = await request(app).get(`/accounts/${source.body.id}`).expect(200);
+  const destinationBalance = await request(app).get(`/accounts/${destination.body.id}`).expect(200);
+  expect(sourceBalance.body.balancePaise).toBe(100);
+  expect(destinationBalance.body.balancePaise).toBe(Number.MAX_SAFE_INTEGER);
+});
+
+test('ERROR (500) Case 18: ledger write failure rolls back both balance updates', async () => {
+  const source = await request(app).post('/accounts').expect(201);
+  const destination = await request(app).post('/accounts').expect(201);
+  await request(app).post(`/accounts/${source.body.id}/deposits`).send({ amountPaise: 100 }).expect(200);
+  db.exec(`
+    CREATE TRIGGER fail_transfer_ledger_insert
+    BEFORE INSERT ON transfers
+    BEGIN
+      SELECT RAISE(ABORT, 'forced ledger failure');
+    END;
+  `);
+
+  await request(app).post('/transfers').send({
+    fromAccountId: source.body.id,
+    toAccountId: destination.body.id,
+    amountPaise: 40,
+  }).expect(500);
+
+  const sourceBalance = await request(app).get(`/accounts/${source.body.id}`).expect(200);
+  const destinationBalance = await request(app).get(`/accounts/${destination.body.id}`).expect(200);
+  expect(sourceBalance.body.balancePaise).toBe(100);
+  expect(destinationBalance.body.balancePaise).toBe(0);
+  expect(db.prepare('SELECT COUNT(*) AS count FROM transfers').get().count).toBe(0);
+});
+
+test('SUCCESS (201) Case 19: simultaneous requests with one idempotency key transfer only once', async () => {
+  const source = await request(app).post('/accounts').expect(201);
+  const destination = await request(app).post('/accounts').expect(201);
+  await request(app).post(`/accounts/${source.body.id}/deposits`).send({ amountPaise: 1000 }).expect(200);
+  const transfer = {
+    fromAccountId: source.body.id,
+    toAccountId: destination.body.id,
+    amountPaise: 250,
+  };
+
+  const attempts = await Promise.all(Array.from({ length: 20 }, () => request(app)
+    .post('/transfers')
+    .set('Idempotency-Key', 'one-concurrent-logical-transfer')
+    .send(transfer)));
+
+  expect(attempts.filter((response) => response.status === 201)).toHaveLength(1);
+  expect(attempts.filter((response) => response.status === 200)).toHaveLength(19);
+  expect(new Set(attempts.map((response) => response.body.transferId)).size).toBe(1);
+  expect(attempts.filter((response) => response.body.replayed === true)).toHaveLength(19);
+  expect(db.prepare('SELECT COUNT(*) AS count FROM transfers').get().count).toBe(1);
+
+  const sourceBalance = await request(app).get(`/accounts/${source.body.id}`).expect(200);
+  const destinationBalance = await request(app).get(`/accounts/${destination.body.id}`).expect(200);
+  expect(sourceBalance.body.balancePaise).toBe(750);
+  expect(destinationBalance.body.balancePaise).toBe(250);
+});
