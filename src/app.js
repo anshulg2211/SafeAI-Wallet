@@ -47,7 +47,21 @@ function createApp(db) {
     return res.json({ id, balancePaise: account.balance_paise, updatedAt: account.updated_at });
   });
 
-  const performTransfer = db.transaction((fromId, toId, amount) => {
+  const performTransfer = db.transaction((fromId, toId, amount, idempotencyKey) => {
+    if (idempotencyKey) {
+      const existing = db.prepare(
+        'SELECT id, from_account_id, to_account_id, amount_paise FROM transfers WHERE idempotency_key = ?'
+      ).get(idempotencyKey);
+      if (existing) {
+        const sameRequest = existing.from_account_id === fromId &&
+          existing.to_account_id === toId && existing.amount_paise === amount;
+        if (!sameRequest) {
+          return { error: 'Idempotency key was already used for a different transfer', status: 409 };
+        }
+        return { id: Number(existing.id), duplicate: true };
+      }
+    }
+
     if (!accountById.get(toId)) {
       return { error: 'Destination account not found', status: 404 };
     }
@@ -65,13 +79,14 @@ function createApp(db) {
     if (credit.changes === 0) return { error: 'Destination account not found', status: 404 };
 
     const transfer = db.prepare(
-      'INSERT INTO transfers (from_account_id, to_account_id, amount_paise) VALUES (?, ?, ?)'
-    ).run(fromId, toId, amount);
+      'INSERT INTO transfers (from_account_id, to_account_id, amount_paise, idempotency_key) VALUES (?, ?, ?, ?)'
+    ).run(fromId, toId, amount, idempotencyKey || null);
     return { id: Number(transfer.lastInsertRowid) };
   });
 
   app.post('/transfers', (req, res) => {
     const { fromAccountId, toAccountId, amountPaise } = req.body || {};
+    const idempotencyKey = req.get('Idempotency-Key');
     if (!Number.isSafeInteger(fromAccountId) || fromAccountId < 1 ||
         !Number.isSafeInteger(toAccountId) || toAccountId < 1 ||
         !isPositivePaise(amountPaise)) {
@@ -80,10 +95,19 @@ function createApp(db) {
     if (fromAccountId === toAccountId) {
       return res.status(400).json({ error: 'Source and destination accounts must differ' });
     }
+    if (idempotencyKey !== undefined && (idempotencyKey.length === 0 || idempotencyKey.length > 255)) {
+      return res.status(400).json({ error: 'Idempotency-Key must contain 1 to 255 characters' });
+    }
 
-    const result = performTransfer.immediate(fromAccountId, toAccountId, amountPaise);
+    const result = performTransfer.immediate(fromAccountId, toAccountId, amountPaise, idempotencyKey);
     if (result.error) return res.status(result.status).json({ error: result.error });
-    return res.status(201).json({ transferId: result.id, fromAccountId, toAccountId, amountPaise });
+    return res.status(result.duplicate ? 200 : 201).json({
+      transferId: result.id,
+      fromAccountId,
+      toAccountId,
+      amountPaise,
+      ...(result.duplicate ? { replayed: true } : {}),
+    });
   });
 
   app.use((err, _req, res, _next) => {

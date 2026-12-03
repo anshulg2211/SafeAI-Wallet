@@ -24,9 +24,26 @@ function createDatabase(filename = path.join(__dirname, '..', 'data', 'wallet.sq
       from_account_id INTEGER NOT NULL REFERENCES accounts(id),
       to_account_id INTEGER NOT NULL REFERENCES accounts(id),
       amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
+      idempotency_key TEXT,
       created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
       CHECK (from_account_id <> to_account_id)
     );
+  `);
+
+  const accountColumns = db.pragma('table_info(accounts)');
+  if (!accountColumns.some((column) => column.name === 'updated_at')) {
+    db.exec('ALTER TABLE accounts ADD COLUMN updated_at TEXT NOT NULL DEFAULT ""');
+    db.exec('UPDATE accounts SET updated_at = created_at WHERE updated_at = ""');
+  }
+
+  const transferColumns = db.pragma('table_info(transfers)');
+  if (!transferColumns.some((column) => column.name === 'idempotency_key')) {
+    db.exec('ALTER TABLE transfers ADD COLUMN idempotency_key TEXT');
+  }
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_transfers_idempotency_key
+    ON transfers(idempotency_key)
+    WHERE idempotency_key IS NOT NULL
   `);
 
   return db;

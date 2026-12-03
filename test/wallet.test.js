@@ -1,3 +1,6 @@
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const request = require('supertest');
 const { createApp } = require('../src/app');
 const { createDatabase } = require('../src/db');
@@ -110,4 +113,88 @@ test('ERROR (409) Case 11: insufficient funds leaves both balances unchanged', a
   const destinationBalance = await request(app).get(`/accounts/${destination.body.id}`).expect(200);
   expect(sourceBalance.body.balancePaise).toBe(0);
   expect(destinationBalance.body.balancePaise).toBe(0);
+});
+
+test('SUCCESS (200) Case 12: repeating an idempotent transfer does not move money twice', async () => {
+  const source = await request(app).post('/accounts').expect(201);
+  const destination = await request(app).post('/accounts').expect(201);
+  await request(app).post(`/accounts/${source.body.id}/deposits`).send({ amountPaise: 500 }).expect(200);
+  const transfer = {
+    fromAccountId: source.body.id,
+    toAccountId: destination.body.id,
+    amountPaise: 100,
+  };
+
+  const first = await request(app).post('/transfers').set('Idempotency-Key', 'transfer-case-12').send(transfer).expect(201);
+  const retry = await request(app).post('/transfers').set('Idempotency-Key', 'transfer-case-12').send(transfer).expect(200);
+
+  expect(retry.body.transferId).toBe(first.body.transferId);
+  expect(retry.body.replayed).toBe(true);
+  const sourceBalance = await request(app).get(`/accounts/${source.body.id}`).expect(200);
+  const destinationBalance = await request(app).get(`/accounts/${destination.body.id}`).expect(200);
+  expect(sourceBalance.body.balancePaise).toBe(400);
+  expect(destinationBalance.body.balancePaise).toBe(100);
+});
+
+test('ERROR (409) Case 13: reusing an idempotency key with different details is refused', async () => {
+  const source = await request(app).post('/accounts').expect(201);
+  const destination = await request(app).post('/accounts').expect(201);
+  await request(app).post(`/accounts/${source.body.id}/deposits`).send({ amountPaise: 500 }).expect(200);
+  const transfer = {
+    fromAccountId: source.body.id,
+    toAccountId: destination.body.id,
+    amountPaise: 100,
+  };
+  await request(app).post('/transfers').set('Idempotency-Key', 'transfer-case-13').send(transfer).expect(201);
+
+  const response = await request(app).post('/transfers')
+    .set('Idempotency-Key', 'transfer-case-13')
+    .send({ ...transfer, amountPaise: 200 })
+    .expect(409);
+
+  expect(response.body.error).toBe('Idempotency key was already used for a different transfer');
+  const sourceBalance = await request(app).get(`/accounts/${source.body.id}`).expect(200);
+  expect(sourceBalance.body.balancePaise).toBe(400);
+});
+
+test('SUCCESS (201) Case 14: concurrent transfers neither create nor lose money', async () => {
+  const source = await request(app).post('/accounts').expect(201);
+  const destination = await request(app).post('/accounts').expect(201);
+  await request(app).post(`/accounts/${source.body.id}/deposits`).send({ amountPaise: 1000 }).expect(200);
+
+  const attempts = await Promise.all(Array.from({ length: 20 }, () => request(app).post('/transfers').send({
+    fromAccountId: source.body.id,
+    toAccountId: destination.body.id,
+    amountPaise: 100,
+  })));
+
+  expect(attempts.filter((response) => response.status === 201)).toHaveLength(10);
+  expect(attempts.filter((response) => response.status === 409)).toHaveLength(10);
+  const sourceBalance = await request(app).get(`/accounts/${source.body.id}`).expect(200);
+  const destinationBalance = await request(app).get(`/accounts/${destination.body.id}`).expect(200);
+  expect(sourceBalance.body.balancePaise).toBe(0);
+  expect(destinationBalance.body.balancePaise).toBe(1000);
+  expect(sourceBalance.body.balancePaise + destinationBalance.body.balancePaise).toBe(1000);
+});
+
+test('SUCCESS (200) Case 15: balances persist after reopening the SQLite database', async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'wallet-persistence-'));
+  const filename = path.join(directory, 'wallet.sqlite');
+  let persistentDb;
+
+  try {
+    persistentDb = createDatabase(filename);
+    const firstApp = createApp(persistentDb);
+    const account = await request(firstApp).post('/accounts').expect(201);
+    await request(firstApp).post(`/accounts/${account.body.id}/deposits`).send({ amountPaise: 850 }).expect(200);
+    persistentDb.close();
+
+    persistentDb = createDatabase(filename);
+    const restartedApp = createApp(persistentDb);
+    const balance = await request(restartedApp).get(`/accounts/${account.body.id}`).expect(200);
+    expect(balance.body.balancePaise).toBe(850);
+  } finally {
+    if (persistentDb && persistentDb.open) persistentDb.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
